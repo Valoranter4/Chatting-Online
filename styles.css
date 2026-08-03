@@ -163,9 +163,35 @@ body {
   padding: 0 24px;
 }
 .empty-hint .hint-together { display: none; }
+.empty-hint .hint-error    { display: none; }
 .has-peers .empty-hint .hint-alone   { display: none; }
 .has-peers .empty-hint .hint-together { display: block; }
+/* networking never came up — say so rather than claiming nobody's here */
+.net-error .empty-hint .hint-alone    { display: none; }
+.net-error .empty-hint .hint-together { display: none; }
+.net-error .empty-hint .hint-error    { display: block; }
 .message-log:has(.message) .empty-hint { display: none; }
+
+/* diagnostics overlay (?debug only) — phones have no console */
+.diag {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  max-height: 45vh;
+  overflow-y: auto;
+  z-index: 9999;
+  margin: 0;
+  padding: 8px 10px;
+  background: #000;
+  color: var(--mint);
+  border-top: 1px solid #333;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
 
 .message {
   margin-bottom: 10px;

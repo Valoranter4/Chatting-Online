@@ -9,12 +9,60 @@
 // dependency, so the app always loads even if a CDN is down/blocked, and
 // there's no third-party supply-chain surface. Nostr relays themselves are
 // real-time event streams: sub-second peer discovery and fast reconnect.
-import { joinRoom } from './vendor/trystero-nostr.js';
+import { joinRoom, getRelaySockets } from './vendor/trystero-nostr.js';
 
 // Debug logging is opt-in via ?debug — keeps the public IP, room key, and
 // other internals out of the console for everyone else (privacy hygiene).
 const DEBUG = new URLSearchParams(location.search).has('debug');
-const log = (...a) => { if (DEBUG) console.log('[comms]', ...a); };
+
+// ------- On-screen diagnostics (?debug) -------
+// Phones have no console, so ?debug paints an overlay instead. This exists
+// because every network failure used to render identically as "you're the
+// first one here" — STUN dead, mismatched room keys, no signaling peers, and
+// a failed WebRTC connection were indistinguishable on a device with no
+// devtools. The room key is shown first so two phones can be compared by eye.
+const diag = {
+  stun: 'pending', ip: null, candidates: [], roomKey: null,
+  joined: false, peers: 0, rejoins: 0, error: null, lines: [],
+};
+let diagRaf = 0;
+function diagRender() {
+  if (!DEBUG) return;
+  const el = document.getElementById('diag');
+  if (!el) return;
+  el.hidden = false;
+  diag.peers = peerCount(); // always read live, never trust cached state
+  let relays = 'n/a';
+  try {
+    const s = getRelaySockets();
+    const urls = Object.keys(s);
+    const open = urls.filter(u => s[u] && s[u].readyState === 1).length;
+    relays = open + '/' + urls.length + ' open';
+  } catch (e) { relays = 'err'; }
+  el.textContent = [
+    'ROOM KEY  ' + (diag.roomKey || '—'),
+    'public ip ' + (diag.ip || '—') + '   stun: ' + diag.stun,
+    'srflx     ' + (diag.candidates.join('  ') || '—'),
+    'joined    ' + (diag.joined ? 'yes' : 'no') + '   rejoins: ' + diag.rejoins,
+    'peers     ' + diag.peers,
+    'relays    ' + relays,
+    diag.error ? 'ERROR     ' + diag.error : null,
+    '',
+    diag.lines.slice(-14).join('\n'),
+  ].filter(v => v !== null).join('\n');
+}
+function diagPoke() {
+  if (!DEBUG || diagRaf) return;
+  diagRaf = requestAnimationFrame(() => { diagRaf = 0; diagRender(); });
+}
+const log = (...a) => {
+  if (!DEBUG) return;
+  console.log('[comms]', ...a);
+  const t = new Date().toTimeString().slice(0, 8);
+  diag.lines.push(t + ' ' + a.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' '));
+  diagPoke();
+};
+if (DEBUG) setInterval(diagRender, 2000); // keep relay socket state fresh
 
 // ------- Config -------
 const COLORS = [
@@ -504,17 +552,43 @@ const STUN_URL  = 'stun:stun.l.google.com:19302';
 // Pull our public IP from a WebRTC server-reflexive ICE candidate. No
 // third-party HTTP API needed — STUN is free, fast, and only sees the
 // minimum (the egress IP) that we'd be revealing to peers anyway.
+// Collects EVERY server-reflexive candidate, then picks one deterministically.
+//
+// This used to resolve on the first srflx candidate that arrived, which is a
+// race: a device can gather candidates on several interfaces and both address
+// families, and arrival order is not stable across devices. Two phones on one
+// WiFi could therefore land on different addresses -> different room keys ->
+// different rooms, and never discover each other. Now we wait for gathering to
+// settle and always prefer IPv4 (and sort, so multiple v4 addresses still pick
+// the same one on both ends). Same input network => same key, every time.
 function getPublicIP() {
   return new Promise((resolve, reject) => {
-    let done = false;
+    let settled = false;
+    let graceTimer = null;
+    let hardTimer = null;
+    const found = [];
     const pc = new RTCPeerConnection({ iceServers: [{ urls: STUN_URL }] });
-    pc.createDataChannel('discover');
-    pc.createOffer()
-      .then(o => pc.setLocalDescription(o))
-      .catch(reject);
+
+    function finish() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(graceTimer);
+      clearTimeout(hardTimer);
+      try { pc.close(); } catch (e) { /* already closed */ }
+      diag.candidates = found.slice();
+      if (!found.length) {
+        diag.stun = 'no srflx candidate';
+        reject(new Error('public IP discovery timed out'));
+        return;
+      }
+      const sorted = found.slice().sort();
+      const v4 = sorted.filter(a => !a.includes(':'));
+      resolve(v4.length ? v4[0] : sorted[0]);
+    }
 
     pc.addEventListener('icecandidate', (e) => {
-      if (done || !e.candidate) return;
+      if (settled) return;
+      if (!e.candidate) { finish(); return; } // null candidate = gathering done
       const cand = e.candidate;
       // Prefer the parsed fields; fall back to splitting the SDP candidate
       // string (`candidate:foundation comp transport prio ADDR port typ TYPE`).
@@ -526,17 +600,21 @@ function getPublicIP() {
         type = parts[7];
       }
       if (type !== 'srflx' || !addr) return; // server-reflexive = public address
-      done = true;
-      pc.close();
-      resolve(addr); // IPv4 or IPv6 — normalized later by roomKeyInput()
+      if (found.indexOf(addr) === -1) {
+        found.push(addr);
+        diag.candidates = found.slice();
+        diagPoke();
+      }
+      // Give the other address family a moment to arrive before deciding.
+      if (!graceTimer) graceTimer = setTimeout(finish, 1200);
     });
 
-    setTimeout(() => {
-      if (done) return;
-      done = true;
-      pc.close();
-      reject(new Error('public IP discovery timed out'));
-    }, 5000);
+    pc.createDataChannel('discover');
+    pc.createOffer()
+      .then(o => pc.setLocalDescription(o))
+      .catch(reject);
+
+    hardTimer = setTimeout(finish, 5000);
   });
 }
 
@@ -642,58 +720,135 @@ function sanitizeIncomingMessage(raw) {
   return { name, text, drawing, fieldW, fieldH };
 }
 
+let room = null;          // current Trystero room handle
+let activeRoomKey = null; // derived once, reused across rejoins
+let lastRejoin = 0;
+
+// Join (or re-join) the room. Safe to call repeatedly — see rejoin().
+function setupRoom(roomKey) {
+  room = joinRoom({ appId: 'comms-speakeasy' }, roomKey);
+  if (DEBUG) window._commsRoom = room; // only exposed in debug mode
+
+  const peerRates = new Map();
+
+  // Connection state drives the send button color (muted vs mint). No peer
+  // count is exposed to the user — just a binary "is anyone listening".
+  function updateConnectionState() {
+    const n = Object.keys(room.getPeers()).length;
+    diag.peers = n;
+    diagPoke();
+    document.documentElement.classList.toggle('has-peers', n > 0);
+  }
+  updateConnectionState();
+  room.onPeerJoin((peerId) => { log('peer joined:', peerId); updateConnectionState(); });
+  room.onPeerLeave((peerId) => {
+    log('peer left:', peerId);
+    peerRates.delete(peerId);  // don't accumulate rate buckets for gone peers
+    updateConnectionState();
+  });
+
+  // Typed action channel for messages. makeAction returns [send, receive].
+  const [sendMsg, onMsg] = room.makeAction('msg');
+  broadcastMessage = sendMsg;
+
+  // Per-peer rate limiter — drop messages above 10/sec/peer to keep a
+  // hostile or runaway peer from flooding the room.
+  function rateOk(peerId) {
+    const now = Date.now();
+    const arr = (peerRates.get(peerId) || []).filter(t => now - t < 1000);
+    arr.push(now);
+    peerRates.set(peerId, arr);
+    return arr.length <= 10;
+  }
+
+  onMsg((raw, peerId) => {
+    if (!rateOk(peerId)) return;
+    const data = sanitizeIncomingMessage(raw);
+    if (!data) return;
+    appendMessage(data.name, data.text, data.drawing, data.fieldW, data.fieldH, false);
+  });
+
+  diag.joined = true;
+  diagPoke();
+}
+
+// Tear down and re-join.
+//
+// Why this exists: Trystero sends its Nostr REQ (subscription) frame exactly
+// once per relay, at join time. If a relay WebSocket drops and reconnects —
+// which mobile does constantly, on every screen lock, app switch, or WiFi
+// power-save nap — the socket comes back and outgoing announcements resume,
+// but the subscription is NOT re-issued. The relay therefore stops forwarding
+// other peers' announcements: the phone keeps shouting and goes permanently
+// deaf, with no error, until a manual reload. Announcements are Nostr
+// ephemeral events with `since: now`, so nothing is replayed to catch up.
+// Re-joining re-sends the REQ frames, which is the only way back.
+// ONLY rejoin when we are actually stranded (zero peers). Rejoining while a
+// connection is live is harmful: Trystero's selfId is fixed for the page's
+// lifetime, so leaving and re-announcing under the same id collides with the
+// connection the other side still holds, and the reconnect loses the race —
+// observed in testing as a healthy 2-peer tab dropping to 0 after a rejoin.
+// Being stranded is exactly the state the dead-subscription bug produces, so
+// gating on it keeps the cure and drops the harm.
+function peerCount() {
+  try { return room ? Object.keys(room.getPeers()).length : 0; } catch (e) { return 0; }
+}
+function rejoin(reason) {
+  if (!activeRoomKey) return;
+  if (peerCount() > 0) return;         // already connected — never disturb it
+  const now = Date.now();
+  if (now - lastRejoin < 5000) return; // debounce bursts of wake events
+  lastRejoin = now;
+  log('rejoining (' + reason + ')');
+  try { if (room) room.leave(); } catch (e) { /* already gone */ }
+  room = null;
+  broadcastMessage = null;
+  diag.rejoins++;
+  try {
+    setupRoom(activeRoomKey);
+  } catch (err) {
+    log('rejoin failed:', String(err));
+  }
+}
+
 (async () => {
   try {
     log('discovering public IP via STUN…');
     const ip = await getPublicIP();
+    diag.ip = ip;
+    diag.stun = 'ok';
     log('public IP:', ip);
 
-    const roomKey = await hashRoomKey(roomKeyInput(ip));
-    log('room key:', roomKey);
+    activeRoomKey = await hashRoomKey(roomKeyInput(ip));
+    diag.roomKey = activeRoomKey;
+    log('room key:', activeRoomKey);
 
     log('joining room…');
-    const room = joinRoom({ appId: 'comms-speakeasy' }, roomKey);
-    if (DEBUG) window._commsRoom = room; // only exposed in debug mode
-
-    const peerRates = new Map();
-
-    // Connection state drives the send button color (muted vs mint). No peer
-    // count is exposed — just a binary "is anyone listening".
-    function updateConnectionState() {
-      const hasPeers = Object.keys(room.getPeers()).length > 0;
-      document.documentElement.classList.toggle('has-peers', hasPeers);
-    }
-    updateConnectionState();
-    room.onPeerJoin((peerId) => { log('peer joined:', peerId); updateConnectionState(); });
-    room.onPeerLeave((peerId) => {
-      log('peer left:', peerId);
-      peerRates.delete(peerId);  // don't accumulate rate buckets for gone peers
-      updateConnectionState();
-    });
-
-    // Typed action channel for messages. makeAction returns [send, receive].
-    const [sendMsg, onMsg] = room.makeAction('msg');
-    broadcastMessage = sendMsg;
-
-    // Per-peer rate limiter — drop messages above 10/sec/peer to keep a
-    // hostile or runaway peer from flooding the room.
-    function rateOk(peerId) {
-      const now = Date.now();
-      const arr = (peerRates.get(peerId) || []).filter(t => now - t < 1000);
-      arr.push(now);
-      peerRates.set(peerId, arr);
-      return arr.length <= 10;
-    }
-
-    onMsg((raw, peerId) => {
-      if (!rateOk(peerId)) return;
-      const data = sanitizeIncomingMessage(raw);
-      if (!data) return;
-      appendMessage(data.name, data.text, data.drawing, data.fieldW, data.fieldH, false);
-    });
-
+    setupRoom(activeRoomKey);
     log('joined room — waiting for peers');
+
+    // Re-join whenever the device wakes or the network changes — the moments
+    // when relay sockets were most likely dropped underneath us.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') rejoin('visible');
+    });
+    window.addEventListener('online',  () => rejoin('online'));
+    window.addEventListener('pageshow', (e) => { if (e.persisted) rejoin('bfcache'); });
+
+    // Self-heal: if we're visible and still alone after a while, assume the
+    // subscription died silently and re-issue it. Costs a few WebSocket
+    // frames; stops once anyone is actually connected.
+    setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      rejoin('still alone');
+    }, 30000);
   } catch (err) {
+    diag.error = String((err && err.message) || err);
+    diag.stun = 'failed';
+    diagPoke();
+    // Tell the user the truth instead of leaving "you're the first one here"
+    // on screen, which is a lie when the network layer never came up.
+    document.documentElement.classList.add('net-error');
     console.error('[comms] networking failed:', err);
   }
 })();

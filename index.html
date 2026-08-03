@@ -27,7 +27,7 @@
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
-  <link rel="stylesheet" href="styles.css?v=31">
+  <link rel="stylesheet" href="styles.css?v=32">
 </head>
 <body>
   <main class="comms-app">
@@ -40,6 +40,7 @@
       <div class="empty-hint">
         <span class="hint-alone">you're the first one here.<br>messages show up when someone else on the same WiFi opens comms too.</span>
         <span class="hint-together">someone else is here — say something.</span>
+        <span class="hint-error">can't reach the network right now.<br>check your connection and reload.</span>
       </div>
     </section>
 
@@ -73,7 +74,10 @@
 
   </main>
 
-  <script type="module" src="app.js?v=28"></script>
+  <!-- diagnostics overlay, populated by app.js only when ?debug is present -->
+  <div id="diag" class="diag" hidden></div>
+
+  <script type="module" src="app.js?v=30"></script>
   <!--
     app.js is an ES module. Trystero is vendored locally in ./vendor, so
     the app loads with no runtime CDN dependency. Peer discovery still needs
