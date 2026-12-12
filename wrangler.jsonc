@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pictochat",
+  "compatibility_date": "2026-01-01",
+  "build": {
+    "command": "rm -rf dist && mkdir -p dist && cp -r *.html *.css *.js vendor dist/ 2>/dev/null || true"
+  },
+  "assets": {
+    "directory": "./dist"
+  }
+}
